@@ -61,7 +61,11 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
     * The function does not raise and does not modify ``email``.
     * Live: at least 85% agreement with tests/fixtures/priority_gold.json.
     """
-    raise NotImplementedError
+    # 真正的实现在 cs329z_hw1/pipelines/priority.py 里，
+    # adapters.py 只做"把测试接口转发到我自己的代码"这件事。
+    from cs329z_hw1.pipelines import priority
+
+    return priority.run(email, lm)
 
 
 def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
@@ -79,7 +83,9 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       site that email is about; it contains no term listed for the gold
       ignore emails.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import daily_digest
+
+    return daily_digest.run(emails, lm)
 
 
 def run_bm25_build(docs: list[str]) -> Any:
@@ -92,7 +98,9 @@ def run_bm25_build(docs: list[str]) -> Any:
     back to ``run_bm25_search``. The index over the archive must build in
     under 15 seconds.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import bm25
+
+    return bm25.build(docs)
 
 
 def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
@@ -113,7 +121,9 @@ def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
       query on average over the archive, and 2 ms for a term that occurs in
       3 of 200,000 documents.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import bm25
+
+    return bm25.search(index, query, k)
 
 
 def run_email_qa(
@@ -139,7 +149,9 @@ def run_email_qa(
       contain an accepted answer, and the ``support`` of every correct
       answer includes at least one gold email.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import email_qa
+
+    return email_qa.run(question, search, lm)
 
 
 # ======================================================================
@@ -171,7 +183,9 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
       ``fn(**args)``: status "ok", ``content == str(return value)``.
     * The registry keeps working after any of these outcomes.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent import registry
+
+    return registry.build(tools)
 
 
 def run_render_tools(schemas: list[dict]) -> str:
@@ -183,7 +197,9 @@ def run_render_tools(schemas: list[dict]) -> str:
     this text, the model must write a correct call for at least 18 of the 20
     requests in tests/fixtures/agent_protocol_requests.json.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent import protocol
+
+    return protocol.render_tools(schemas)
 
 
 def run_parse_response(text: str) -> ParsedResponse:
@@ -203,7 +219,9 @@ def run_parse_response(text: str) -> ParsedResponse:
       is exactly the original call, never a different one. If the cut is
       inside the arguments, ``tool_call`` is None and ``error`` is set.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent import protocol
+
+    return protocol.parse_response(text)
 
 
 def run_format_tool_call(text: str, call: ToolCall) -> str:
@@ -222,7 +240,9 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
       complete call in your own format.
     * ``call`` is not modified.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent import protocol
+
+    return protocol.format_call(text, call)
 
 
 def run_agent_session(
@@ -338,7 +358,9 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules.
     """
-    raise NotImplementedError
+    from cs329z_hw1.agent import session
+
+    return session.build(lm, tools, config)
 
 
 def run_build_doc_index(docs: list[dict]) -> Any:
@@ -351,7 +373,9 @@ def run_build_doc_index(docs: list[dict]) -> Any:
     it to both; your ``search_docs`` and ``read_doc`` tools should build it
     the first time a tool needs it and share it.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import doc_retrieval
+
+    return doc_retrieval.build_index(docs)
 
 
 def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
@@ -368,7 +392,9 @@ def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
       document and its snippet contains the word.
     * The same call returns the same results every time.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import doc_retrieval
+
+    return doc_retrieval.search_docs(index, query, k)
 
 
 def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
@@ -387,4 +413,6 @@ def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
     * An unknown ``doc_id``, or a ``start_line`` outside
       ``1..total_lines``, raises ValueError or LookupError.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines import doc_retrieval
+
+    return doc_retrieval.read_doc(index, doc_id, start_line)

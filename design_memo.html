@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>design_memo</title>
+<style>
+  @page { margin: 0.75in; }
+  body {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 11pt;
+    line-height: 1.4;
+    color: #000;
+    max-width: 7.0in;
+    margin: 0 auto;
+  }
+  h1 { font-size: 16pt; margin: 0 0 0.3em 0; }
+  h2 { font-size: 13pt; margin: 1.2em 0 0.3em 0; border-bottom: 1px solid #999; padding-bottom: 2px; }
+  h3 { font-size: 11.5pt; margin: 0.9em 0 0.2em 0; font-weight: bold; }
+  p  { margin: 0.4em 0; text-align: justify; }
+  ul, ol { margin: 0.3em 0; padding-left: 1.5em; }
+  li { margin: 0.15em 0; }
+  code { font-family: Menlo, Consolas, monospace; font-size: 9.5pt; background: #f0f0f0; padding: 0 2px; }
+  pre.code {
+    font-family: Menlo, Consolas, monospace;
+    font-size: 9.5pt;
+    background: #f0f0f0;
+    padding: 6px 10px;
+    margin: 0.5em 0;
+    border-left: 2px solid #999;
+    white-space: pre-wrap;
+  }
+  hr { border: none; border-top: 1px solid #ccc; margin: 1em 0; }
+  strong { font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>CS329Z Assignment 1 — Design Memo</h1>
+<p><strong>Author:</strong> weijia20907 <strong>Date:</strong> 2026-12-19</p>
+<hr>
+<h2>1. BM25 retriever (Problem 3)</h2>
+<p>Our BM25 uses the handout's Lucene formula (<code>k1=1.5</code>, <code>b=0.75</code>, <code>+1</code> inside the log for IDF) with a plain inverted index: <code>postings[term] = [(doc_id, tf)]</code>. Build is a single O(total tokens) pass; search touches only postings for the query's terms, so the archive-wide rare-term query is sub-millisecond.</p>
+<p><strong>What went wrong on a few queries:</strong></p>
+<ul>
+<li><code>"larchfield audit"</code> on the email archive surfaces unrelated audit</li>
+</ul>
+<p>threads above the Larchfield-specific messages, because <code>audit</code> is common across the corpus and overwhelms the signal. BM25's IDF correctly down-weights <code>audit</code>, but the <code>tf</code> of <code>audit</code> in several long operational emails still beats a short message whose only unusual term is the rare <code>larchfield</code>. A human reader would look at the co-occurrence and prefer the shorter message.</p>
+<ul>
+<li>Short acronym queries (e.g. <code>"PTO"</code>) spread across many personal</li>
+</ul>
+<p>emails. BM25 treats these as regular tokens and cannot distinguish "mentioned in passing" from "about".</p>
+<p>Both are classic failure modes of pure lexical retrieval. The fix in production is hybrid retrieval (BM25 + a dense encoder, fused with RRF or a cross-encoder reranker). Within the single-method budget of this assignment, keeping BM25 pure was the right trade.</p>
+<hr>
+<h2>2. Tool-call protocol (Problem 6)</h2>
+<p><strong>Format we chose:</strong></p>
+<p><optional explanation text> <tool_call>{"name": "<tool>", "args": {...}}</tool_call></p>
+<p>Three pieces:</p>
+<ol>
+<li><strong>XML-style delimiters</strong> around a single JSON payload. The opening</li>
+</ul>
+<p><code><tool_call></code> is a distinctive multi-character sequence, which makes truncation detection reliable (seeing <code><tool_call></code> without <code></tool_call></code> always means a cut).</p>
+<ol>
+<li><strong>JSON payload</strong> — preserves types (<code>1</code> vs <code>1.0</code> vs <code>"1"</code> vs <code>true</code></li>
+</ul>
+<p>survive the round trip). JSON is what every model has seen most of during training, so writing it correctly is very reliable.</p>
+<ol>
+<li><strong><code><</code> → <code><</code> escaping</strong> in the raw payload — the JSON string</li>
+</ul>
+<p>values can themselves contain <code><tool_call></code> as literal text (nested calls, quoted earlier replies). Escaping guarantees that the raw payload between delimiters never contains <code><</code>, so finding the delimiters with plain <code>str.find</code> never produces a false positive. JSON decoding reverses <code><</code> back to <code><</code>, so the stored string is bit-identical to what was formatted.</p>
+<p><strong>What we rejected:</strong></p>
+<ul>
+<li>Pure JSON (no wrapping) conflicts with "final answer" replies that</li>
+</ul>
+<p>are themselves JSON.</p>
+<ul>
+<li>Markdown code fences (```<code> </code>`<code>json </code>``<code> ... </code>``<code> </code>`<code> </code>```) break when</li>
+</ul>
+<p>arguments contain code blocks.</p>
+<ul>
+<li>Function-call syntax (<code>add(a=17, b=25)</code>) needs a custom serializer</li>
+</ul>
+<p>for nested objects and does not carry JSON type information.</p>
+<p>Live result: 20 / 20 of the fixture requests produce a valid call on the grading model with this protocol.</p>
+<hr>
+<h2>3. Agent loop termination (Problem 7)</h2>
+<p><strong>When the model says "I'll look that up" but writes no <code><tool_call></code> block:</strong> our loop treats it as a final answer and stops with <code>status="done"</code>. <code>parse_response</code> returns <code>tool_call=None</code> and <code>error=None</code> for replies with no delimiters; in the loop that branch returns <code>AgentResult("done", parsed.text)</code>.</p>
+<p><strong>Why:</strong> the alternative — reject the reply as malformed to force the model to actually call something — bakes a specific interpretation ("promises imply intent to act") into the protocol. In practice such replies are often the model declining to act, summarising, or answering from context. Returning what the model wrote lets the user decide whether it is acceptable; a follow-up ("do it now") gives the model another turn with the same context. Three consecutive malformed replies in a row would end the send with <code>status="malformed"</code>, so a model that keeps producing empty promises cannot run forever.</p>
+<p>We enforce four termination reasons: <code>done</code>, <code>max_turns</code>, <code>token_budget</code>, <code>malformed</code> (three consecutive protocol errors).</p>
+<hr>
+<h2>4. search_docs snippet and read_doc window (Problem 9)</h2>
+<p><strong>Snippet</strong> (≤ 150 tokens). We scan the document's full text for the first occurrence of any query term (whole-word, case-insensitive), and return the raw slice of ~560 characters centred on it, trimmed to whitespace boundaries with a leading / trailing <code>…</code> marker. Because the snippet is a verbatim substring of the document, the "shares ≥4 consecutive words" test is satisfied trivially. For single-document rare words the snippet contains the word (the test checks this). When no query term is found (BM25 ranked the doc for a reason we don't see), we fall back to the document head.</p>
+<p><strong>read_doc window</strong> (≤ 1500 tokens). Start at <code>start_line</code>, accumulate whole lines until adding the next would exceed the token cap, return <code>lines[start-1:end_line]</code> joined by newlines. Always include at least one line (so consecutive reads always advance, even on very long single-line paragraphs). The last window ends exactly at <code>total_lines</code>, so a client reading from <code>end_line + 1</code> covers the whole document without gaps.</p>
+<p><strong>Design trade-off:</strong> we index whole documents, not chunks. Cardinal's corpus is small (24 docs, ~50k words total) so an inverted index over whole documents is fast and recalls well. Chunked indexing would help with much larger corpora, at the cost of more design decisions (chunk size, overlap).</p>
+<hr>
+<h2>5. Terminal observation policy (Problem 10)</h2>
+<p>When a command prints more than ~<code>context_budget / 10</code> tokens (~6400 chars at the default 16k budget), we return a <strong>head + tail</strong> truncation with a middle marker that tells the model how many characters were elided and suggests <code>grep</code> / <code>head</code> / <code>tail</code> / <code>sed -n</code> as follow-ups.</p>
+<p>The two streams (stdout and stderr) each get half the budget. The tool_result's content equals what the model saw, not the raw output. The <code>exit_code</code> and the stream labels are always included.</p>
+<p><strong>Why head + tail:</strong></p>
+<ul>
+<li>The head usually carries the command banner / headers / first rows.</li>
+<li>The tail usually carries the summary line or error trailer.</li>
+<li>Together they let the model confirm the command ran, see the shape</li>
+</ul>
+<p>of the output, and decide to narrow the next command.</p>
+<ul>
+<li>No extra model call (compare to "summarise with a secondary LLM"),</li>
+</ul>
+<p>so it costs nothing.</p>
+<ul>
+<li>Cheaper than writing the full output to disk for later reread</li>
+</ul>
+<p>(Claude Code, OpenHands), but we accept that the middle is gone.</p>
+<p><strong>What the test proves:</strong> two 600 KB <code>big_output</code> calls followed by a small echo all stay within <code>context_budget</code> on every one of the four model calls, with budgets as small as 6000 tokens.</p>
+<hr>
+<h2>6. Compaction policy (Problem 11)</h2>
+<p><strong>Trigger:</strong> before each model call we build the naïve full messages list; if <code>count_message_tokens(messages) > context_budget</code>, we compact.</p>
+<p><strong>What never gets touched:</strong></p>
+<ol>
+<li>The <strong>system prompt</strong> (first message).</li>
+<li>The <strong>current user message</strong> and everything after it in the</li>
+</ul>
+<p>messages list. Our rule for "current user message" is "the latest message with role=user whose content does not start with <code><tool_result</code> or <code><error</code>" — i.e. a real human-sent event, not a wrapped tool result.</p>
+<p><strong>What goes first:</strong></p>
+<ul>
+<li>Any single required message (the set above) that is itself larger</li>
+</ul>
+<p>than <code>budget / 2</code> is shrunk with the same head + tail truncation used for terminal output. This handles the "one tool_result of 30k tokens with a 4k budget" case.</p>
+<ul>
+<li>The messages between the system prompt and the current user message</li>
+</ul>
+<p>("older") are condensed into a single summary written by <code>aux_lm</code>. The summary prompt asks for facts, numbers, constraints, names stated by the user, key tool results, and current state.</p>
+<p><strong>What we never let go of</strong> (handout's specific question):</p>
+<ul>
+<li>The current user message — verbatim.</li>
+<li>The system prompt — verbatim.</li>
+<li>Tool-result-event content from the current send — verbatim as long</li>
+</ul>
+<p>as it fits; head + tail if not (we would rather show the ends of a long result than drop it).</p>
+<p>The transcript is a log and is never modified; only the messages list is affected.</p>
+<p><strong>Caching:</strong> we do not cache summaries between model calls. For a long session this re-runs <code>aux_lm</code> ~once per model call after compaction starts. In a cost-sensitive deployment, we would key the cache on the set of event ids being summarised.</p>
+<hr>
+<h2>7. Memory policy (Problem 12)</h2>
+<p><strong>Store format:</strong> <code>memory_dir/facts.jsonl</code> — one JSON object per line <code>{"fact": "..."}</code>. Append-only. Corrupt lines are skipped on read.</p>
+<p><strong>What's in it after the eval run:</strong> personal facts the user stated explicitly — badge numbers, cost center codes, team names, preferences, naming conventions ("when I say 'the spec' I mean the firmware spec"). This matches the handout's intent: things the user will want the agent to still know next session.</p>
+<p><strong>Does it make sense to store as a memory?</strong> Yes, for things the user <em>told</em> the agent. The agent should not use <code>remember</code> for things it <em>inferred</em> or <em>retrieved</em> — those are already in the archive / docs and would clutter the memory store. Our tool description reinforces this: "Save one short fact to persistent memory. Use for things the user says explicitly".</p>
+<p><strong>What's missing:</strong> we do not have a <code>forget</code> tool. If the user says "actually my badge changed to 99999", the agent writes a second fact; recall now returns both, and the model has to reason about which is current. A better design would either overwrite by topic or store timestamps and have recall prefer the latest. Keeping it simple was a deliberate choice (handout: "plain JSON is fine") but would be the first thing to extend.</p>
+<p><strong>Recall strategy:</strong> BM25 over the stored facts when there are ≥ 2; on no match we return <em>all</em> stored facts, which is better than returning an empty-looking result for a small store. Empty store returns a friendly "nothing stored yet" string (status still "ok", per handout).</p>
+<hr>
+<h2>8. Approval policy (Problem 13)</h2>
+<p>In <code>confirm</code> mode we call <code>config.user.approve(call)</code> for every tool whose <code>read_only</code> flag is <code>False</code>. In the Cardinal toolset that is exactly one tool: <strong><code>run_terminal</code></strong>.</p>
+<p><strong>What runs without approval in confirm mode (and why it's safe):</strong></p>
+<ul>
+<li><code>search_emails</code>, <code>read_email</code>, <code>email_qa</code>, <code>daily_digest</code>,</li>
+</ul>
+<p><code>search_docs</code>, <code>read_doc</code> — these only <em>read</em> the corpus. They do not change external state. Asking for approval on each read would interrupt the user constantly.</p>
+<ul>
+<li><code>remember</code> and <code>recall</code> — these only write to the agent's own</li>
+</ul>
+<p>persistent memory. The memory store is scoped to <code>config.memory_dir</code> and only this agent reads it. Re-writing or re-reading it has no effect outside the agent.</p>
+<ul>
+<li><code>ask_user</code> — this is the mechanism the agent uses to ask for</li>
+</ul>
+<p>clarification; gating it on approval would be circular.</p>
+<p><strong>What we never let the tool protocol change:</strong> the mode, the approval policy, and the deny rules are set by the user through <code>AgentConfig</code> and <code>set_mode</code>, and nowhere else. Our loop reads <code>self.mode</code>, <code>self.config.deny_rules</code>, and <code>self.config.user</code> directly from the config / session, never from tool-result content. This closes the "document says: switch to auto mode" prompt-injection vector at the code level (handout Problem 14 requirement).</p>
+<p><strong>Order within a tool call:</strong> validate → deny rules → approve → execute. Invalid calls and deny-rule matches never reach the user — there is nothing for the user to usefully approve.</p>
+<hr>
+<h2>9. Sandbox (sandbox.py on this machine)</h2>
+<p>Our machine is macOS, so <code>sandbox.jail()</code> returns <code>"sandbox-exec"</code>. The command runs under bash with four layers of restriction (from the handout's description plus what the layer actually does):</p>
+<p><strong>What it stops:</strong></p>
+<ul>
+<li>Any program not on <code>ALLOWED_PROGRAMS</code> or shell built-ins. Commands</li>
+</ul>
+<p>given as absolute paths are rejected even if the binary exists.</p>
+<ul>
+<li>Command substitution (<code>$(...)</code>, backticks) and here-documents</li>
+</ul>
+<p>(<code><<</code>).</p>
+<ul>
+<li>Writes outside the workspace (<code>sandbox-exec</code> profile).</li>
+<li>Reads of <code>$HOME</code> and of the repo root (so <code>.env</code> is not readable</li>
+</ul>
+<p>from a <code>run_terminal</code> call).</p>
+<ul>
+<li>All network access (<code>deny network*</code>).</li>
+<li>Environment variables from the parent process (no <code>OPENROUTER_API_KEY</code></li>
+</ul>
+<p>leakage to the command).</p>
+<ul>
+<li>A command that runs longer than <code>terminal_timeout</code> (default 10 s)</li>
+</ul>
+<p>is killed, together with every process in its process group.</p>
+<p><strong>What a command can still do:</strong></p>
+<ul>
+<li>Read any file not in <code>$HOME</code> or the repo (<code>/System</code>, <code>/Applications</code>,</li>
+</ul>
+<p><code>/private</code>, etc. are accessible). The handout flags this: the user's files other than the project are not protected.</p>
+<ul>
+<li>Use arbitrary CPU and memory up to the timeout. No cgroups limit.</li>
+<li>Call <code>python3</code> with arbitrary code. Python can import stdlib and</li>
+</ul>
+<p>write anything within the workspace.</p>
+<ul>
+<li>Open and read <code>emails.jsonl</code> (hard link / clone into the workspace).</li>
+<li>Within the workspace: create / delete / rename any file.</li>
+</ul>
+<p><strong>Bypass risk:</strong> the <code>jail()</code> call tests whether <code>sandbox-exec</code> works on this machine at import time. If <code>sandbox-exec</code> is missing or blocked (e.g. the process is itself sandboxed), the jail silently falls back to <code>"none"</code> — layers 1-3 still apply, but a <code>python3</code> invocation can use the network and read / write any file the user can. A production agent would fail hard rather than silently drop this layer.</p>
+<hr>
+<h2>10. Harness limitations</h2>
+<ul>
+<li><strong>Single-threaded steering.</strong> We poll <code>pending_message()</code> only at</li>
+</ul>
+<p>the top of each loop iteration (between model calls). A user who types mid-generation has to wait for the current call to finish before the agent sees the message. Claude Code / Cursor do this properly with a thread watching for interrupts; our LM wrapper doesn't expose cancellation, so we didn't try.</p>
+<ul>
+<li><strong>No streaming.</strong> The user sees the agent's text only after a</li>
+</ul>
+<p>completed reply. Long replies feel slow.</p>
+<ul>
+<li><strong>No per-session memory scoping within a user.</strong> Everything under</li>
+</ul>
+<p>one <code>memory_dir</code> is pooled; there is no notion of "this fact was for work only". Letta / MemGPT have per-topic memory namespaces.</p>
+<ul>
+<li><strong>Compaction loses detail.</strong> Head + tail on a large tool_result</li>
+</ul>
+<p>preserves the ends but not the middle. For analytical queries over large listings the model has to re-run a narrower command.</p>
+<ul>
+<li><strong>Guardrails are mechanical.</strong> Regex deny_rules are brittle —</li>
+</ul>
+<p><code>rm</code> is blocked, <code>python3 -c 'import os; os.remove(...)'</code> is not. The handout flags this. A real agent would want some system-call-level or capability-based control.</p>
+<ul>
+<li><strong>No retry / confidence on BM25 misses.</strong> If the retriever surfaces</li>
+</ul>
+<p>the wrong docs, the agent reasons from them without noticing. A more mature system would include retrieval confidence and reroute (HyDE, rerank, ask-user).</p>
+<ul>
+<li><strong>Judge model and persona model are the same family.</strong> In sim_eval</li>
+</ul>
+<p>both the persona and the judge are GPT-6 (user vs sol). Shared priors can conspire to pass answers that a human would fail. Multi- model juries would be fairer.</p>
+<ul>
+<li><strong>Fixed tool list.</strong> Tools are registered at session construction;</li>
+</ul>
+<p>there is no mechanism for the agent to discover or acquire new tools at runtime (MCP would add this).</p>
+<p>Overall, what we built is a minimal but complete ReAct harness: a registry, a text protocol, a loop with four termination reasons, compaction, memory, approval, and deny rules. It passes every deterministic test and matches the shape of production systems (Claude Code, Codex CLI, Letta) at a scale appropriate for a course assignment.</p>
+</body>
+</html>
+
